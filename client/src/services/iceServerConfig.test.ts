@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getFallbackIceServers } from './iceServerConfig.ts';
+import { getFallbackIceServers, resolveIceTransportPolicy } from './iceServerConfig.ts';
 
 describe('iceServerConfig', () => {
   it('returns valid fallback Google STUN servers', () => {
@@ -25,6 +25,13 @@ describe('iceServerConfig', () => {
     }
     expect(allUrls.some((u) => u.includes(':3478'))).toBe(true);
     expect(allUrls.some((u) => u.includes(':19302'))).toBe(true);
+  });
+
+  it('supports relay-only testing mode via URL query parameter or localStorage', () => {
+    expect(resolveIceTransportPolicy('', null)).toBe('all');
+    expect(resolveIceTransportPolicy('?iceTransportPolicy=relay', null)).toBe('relay');
+    expect(resolveIceTransportPolicy('?icePolicy=relay', null)).toBe('relay');
+    expect(resolveIceTransportPolicy('', 'relay')).toBe('relay');
   });
 });
 

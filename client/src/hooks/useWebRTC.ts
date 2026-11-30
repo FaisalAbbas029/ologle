@@ -1,5 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { fetchIceServerConfig, getFallbackIceServers } from '../services/iceServerConfig.ts';
+import {
+  fetchIceServerConfig,
+  getFallbackIceServers,
+  resolveIceTransportPolicy,
+  clearIceServerConfigCache,
+} from '../services/iceServerConfig.ts';
 import { ologleSocket } from '../services/ologleSocket.ts';
 
 interface QueuedWebRTCSignal {
@@ -15,6 +20,7 @@ interface UseWebRTCOptions {
   onSendSignal: (signal: any) => boolean | void;
   incomingSignal: { signal: any; id: number; queue?: QueuedWebRTCSignal[] } | null;
   autoStart?: boolean;
+  iceTransportPolicy?: RTCIceTransportPolicy;
 }
 
 export type WebRTCConnectionState =
@@ -33,6 +39,7 @@ export type WebRTCConnectionState =
 const TELEMETRY_STAGES = new Set([
   'peer.created',
   'turn.unavailable',
+  'ice.relay.gathered',
   'sdp.offer.sent',
   'sdp.offer.received',
   'sdp.answer.sent',
@@ -177,6 +184,7 @@ export const useWebRTC = ({
   onSendSignal,
   incomingSignal,
   autoStart = true,
+  iceTransportPolicy,
 }: UseWebRTCOptions) => {
   const [connectionState, setConnectionState] = useState<WebRTCConnectionState>('idle');
   const [isCameraOn, setIsCameraOn] = useState(mediaMode === 'video');
@@ -463,15 +471,21 @@ export const useWebRTC = ({
 
       if (generation !== peerConnectionGenerationRef.current) return null;
 
+      const effectivePolicy = iceTransportPolicy || resolveIceTransportPolicy();
       const pc = new RTCPeerConnection({
         iceServers,
         iceCandidatePoolSize: 2,
+        iceTransportPolicy: effectivePolicy,
       });
       pcRef.current = pc;
       hasInitializedPcRef.current = true;
       // Preserve any early candidates in iceCandidatesQueue.current so they are not wiped
       setConnectionState('connecting');
-      logWebRTC('peer.created', { roomId, role: isInitiatorRef.current ? 'initiator' : 'responder' });
+      logWebRTC('peer.created', {
+        roomId,
+        role: isInitiatorRef.current ? 'initiator' : 'responder',
+        iceTransportPolicy: effectivePolicy,
+      });
 
       const remoteStream = new MediaStream();
       remoteStreamRef.current = remoteStream;
@@ -648,17 +662,26 @@ export const useWebRTC = ({
         }
       };
 
+      let relayCandidateLogged = false;
       pc.onicecandidate = (event) => {
         if (!event.candidate) return;
         const sent = onSendSignalRef.current({
           type: 'candidate',
           candidate: event.candidate.toJSON(),
         });
+        const candType = event.candidate.type || 'unknown';
         logWebRTC('ice.candidate.sent', {
           roomId,
-          candidateType: event.candidate.type || 'unknown',
+          candidateType: candType,
           sent: sent !== false,
         });
+        if (candType === 'relay' && !relayCandidateLogged) {
+          relayCandidateLogged = true;
+          logWebRTC('ice.relay.gathered', {
+            roomId,
+            protocol: event.candidate.protocol || 'unknown',
+          });
+        }
       };
 
       pc.onicecandidateerror = (event) => {
@@ -791,6 +814,7 @@ export const useWebRTC = ({
           const stream = localStreamRef.current;
           if (!stream) return;
 
+          clearIceServerConfigCache();
           logWebRTC('recovery.recreating-pc', { roomId, attempt: iceRetryAttemptRef.current });
           if (pcRef.current) {
             try { pcRef.current.close(); } catch {}

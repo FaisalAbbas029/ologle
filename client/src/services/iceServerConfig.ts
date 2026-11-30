@@ -1,8 +1,9 @@
 import { resolveWebSocketUrl } from './ologleSocket.ts';
 
-interface IceServerResponse {
+export interface IceServerResponse {
   iceServers: RTCIceServer[];
   relayAvailable: boolean;
+  turnConfigDetected?: boolean;
   expiresAt: number | null;
 }
 
@@ -19,6 +20,34 @@ const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
 let cachedConfig: IceServerResponse | null = null;
 let cachedUntil = 0;
 
+export function clearIceServerConfigCache(): void {
+  cachedConfig = null;
+  cachedUntil = 0;
+}
+
+export function resolveIceTransportPolicy(
+  search = typeof window !== 'undefined' ? window.location.search : '',
+  storageValue: string | null = typeof window !== 'undefined'
+    ? (() => {
+        try {
+          return window.localStorage.getItem('ologle_ice_transport_policy');
+        } catch {
+          return null;
+        }
+      })()
+    : null
+): RTCIceTransportPolicy {
+  try {
+    const params = new URLSearchParams(search || '');
+    const queryPolicy = (params.get('iceTransportPolicy') || params.get('icePolicy') || '').trim().toLowerCase();
+    if (queryPolicy === 'relay') return 'relay';
+  } catch {}
+  if (storageValue && storageValue.trim().toLowerCase() === 'relay') {
+    return 'relay';
+  }
+  return 'all';
+}
+
 function isIceServer(value: unknown): value is RTCIceServer {
   if (!value || typeof value !== 'object') return false;
   const server = value as Record<string, unknown>;
@@ -30,8 +59,13 @@ function isIceServer(value: unknown): value is RTCIceServer {
     (server.credential === undefined || typeof server.credential === 'string');
 }
 
-export async function fetchIceServerConfig(): Promise<IceServerResponse> {
-  if (cachedConfig && cachedUntil > Date.now()) {
+export async function fetchIceServerConfig(forceRefresh = false): Promise<IceServerResponse> {
+  if (
+    !forceRefresh &&
+    cachedConfig &&
+    cachedConfig.relayAvailable &&
+    cachedUntil > Date.now()
+  ) {
     return cachedConfig;
   }
 
@@ -102,12 +136,19 @@ export async function fetchIceServerConfig(): Promise<IceServerResponse> {
     const result: IceServerResponse = {
       iceServers: mergedServers,
       relayAvailable: config.relayAvailable,
+      turnConfigDetected: typeof config.turnConfigDetected === 'boolean' ? config.turnConfigDetected : config.relayAvailable,
       expiresAt,
     };
-    cachedConfig = result;
-    cachedUntil = result.expiresAt
-      ? Math.max(Date.now(), result.expiresAt * 1000 - 60_000)
-      : Date.now() + 5 * 60_000;
+    if (result.relayAvailable) {
+      cachedConfig = result;
+      cachedUntil = result.expiresAt
+        ? Math.max(Date.now(), result.expiresAt * 1000 - 60_000)
+        : Date.now() + 2 * 60_000;
+    } else {
+      // Never cache a STUN-only response so newly added TURN credentials take effect on the very next call
+      cachedConfig = null;
+      cachedUntil = 0;
+    }
     return result;
   } finally {
     window.clearTimeout(timeout);

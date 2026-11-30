@@ -34,13 +34,17 @@ describe('ICE server configuration', () => {
     expect(JSON.stringify(config)).not.toContain(secret);
   });
 
-  it('rejects partial or malformed TURN configuration', () => {
+  it('rejects partial or malformed TURN configuration without exposing credentials in error messages', () => {
     expect(() => createIceServerConfig({ TURN_SHARED_SECRET: 'secret' }))
       .toThrow('TURN_URLS and TURN_SHARED_SECRET must both be configured.');
     expect(() => createIceServerConfig({
       TURN_URLS: 'https://not-a-turn-server.example',
       TURN_SHARED_SECRET: 'secret',
     })).toThrow('TURN_URLS must contain only valid turn: or turns: URLs.');
+    expect(() => createIceServerConfig({
+      TURN_URLS: 'turn:global.relay.metered.ca:80',
+      TURN_USERNAME: 'only-username',
+    })).toThrow('Both TURN_USERNAME and TURN_CREDENTIAL must be configured together.');
   });
 
   it('supports static TURN_USERNAME and TURN_CREDENTIAL with automatic UDP/TCP transport expansion and priority over TURN_SHARED_SECRET', () => {

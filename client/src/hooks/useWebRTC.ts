@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchIceServerConfig, getFallbackIceServers } from '../services/iceServerConfig.ts';
+import { ologleSocket } from '../services/ologleSocket.ts';
 
 interface QueuedWebRTCSignal {
   signal: any;
@@ -29,8 +30,38 @@ export type WebRTCConnectionState =
   | 'reconnecting'
   | 'offline';
 
+const TELEMETRY_STAGES = new Set([
+  'peer.created',
+  'turn.unavailable',
+  'sdp.offer.sent',
+  'sdp.offer.received',
+  'sdp.answer.sent',
+  'sdp.answer.received',
+  'ice.gathering.state',
+  'ice.connection.state',
+  'peer.connection.state',
+  'ice.candidate-pair.selected',
+  'ice.candidate.error',
+  'peer.connection.timeout',
+  'ice.restart.sent',
+  'ice.restart.requested-from-initiator',
+  'recovery.recreating-pc',
+  'recovery.exhausted',
+  'track.received',
+]);
+
 function logWebRTC(event: string, details: Record<string, string | number | boolean | null>): void {
   console.info('[webrtc]', { event, ...details });
+  if (TELEMETRY_STAGES.has(event) && details.roomId && details.roomId !== 'queue-waiting') {
+    try {
+      ologleSocket.send({
+        type: 'WEBRTC_DIAGNOSTIC',
+        roomId: String(details.roomId),
+        stage: event,
+        details,
+      });
+    } catch {}
+  }
 }
 
 // Creates a lightweight, high-performance virtual MediaStream with an animated canvas video track (when includeVideo is true) and silent audio track
@@ -420,9 +451,9 @@ export const useWebRTC = ({
         const config = await fetchIceServerConfig();
         iceServers = config.iceServers;
         if (!config.relayAvailable) {
-          console.warn('[webrtc]', {
-            event: 'turn.unavailable',
-            message: 'TURN is not configured; calls may fail on restrictive networks.',
+          logWebRTC('turn.unavailable', {
+            roomId,
+            relayAvailable: false,
           });
         }
       } catch (error) {
@@ -714,6 +745,24 @@ export const useWebRTC = ({
           await pc.setLocalDescription(offer);
           const sent = onSendSignalRef.current({ type: 'offer', sdp: pc.localDescription });
           logWebRTC('ice.restart.sent', { roomId, sent: sent !== false });
+
+          // Retransmit ICE restart offer after 2.5s if responder has not yet answered (have-local-offer)
+          if (offerRetransmitTimerRef.current !== null) {
+            window.clearTimeout(offerRetransmitTimerRef.current);
+          }
+          offerRetransmitTimerRef.current = window.setTimeout(() => {
+            offerRetransmitTimerRef.current = null;
+            if (
+              pcRef.current === pc &&
+              pc.connectionState !== 'connected' &&
+              pc.signalingState === 'have-local-offer' &&
+              pc.localDescription
+            ) {
+              const resent = onSendSignalRef.current({ type: 'offer', sdp: pc.localDescription });
+              logWebRTC('sdp.offer.retransmitted', { roomId, sent: resent !== false });
+            }
+          }, 2500);
+
           if (sent === false && disconnectTimerRef.current === null) {
             disconnectTimerRef.current = window.setTimeout(() => {
               disconnectTimerRef.current = null;
@@ -798,15 +847,16 @@ export const useWebRTC = ({
 
           if (pcRef.current && pcRef.current.connectionState === 'connected') return;
 
-          // Attempt 0 & 1: ICE restart or offer re-send on existing connection
+          // Attempt 0..3: Prefer non-destructive ICE restart or offer re-send on existing connection
+          // so active DTLS/transceiver state is preserved across asymmetric network hiccups.
           if (
-            attempt < 2 &&
+            attempt < 4 &&
             pcRef.current &&
             (pcRef.current.signalingState === 'stable' || pcRef.current.signalingState === 'have-local-offer')
           ) {
             void restartIce();
           } else {
-            // Attempt 2+: Full clean PeerConnection re-creation
+            // Final attempt: Full clean PeerConnection re-creation
             await recreatePeerConnection();
           }
         }, delay);
@@ -1090,14 +1140,18 @@ export const useWebRTC = ({
 
           if (signal.type === 'peer_ready') {
             const currentPc = pcRef.current;
-            if (isInitiatorRef.current && currentPc && currentPc.connectionState !== 'connected') {
-              if (currentPc.signalingState === 'have-local-offer' && currentPc.localDescription) {
-                const sent = onSendSignalRef.current({ type: 'offer', sdp: currentPc.localDescription });
-                logWebRTC('sdp.offer.resent-on-peer-ready', { roomId, sent: sent !== false });
-              } else if (currentPc.signalingState === 'stable') {
-                // Responder either finished media setup after an earlier reset or recreated its PeerConnection:
-                // send a fresh offer with iceRestart so both sides converge on the same SDP/ICE generation.
-                void restartIceRef.current();
+            if (isInitiatorRef.current && currentPc) {
+              const shouldNegotiate =
+                currentPc.connectionState !== 'connected' || Boolean(signal.iceRestart);
+              if (shouldNegotiate) {
+                if (currentPc.signalingState === 'have-local-offer' && currentPc.localDescription) {
+                  const sent = onSendSignalRef.current({ type: 'offer', sdp: currentPc.localDescription });
+                  logWebRTC('sdp.offer.resent-on-peer-ready', { roomId, sent: sent !== false });
+                } else if (currentPc.signalingState === 'stable') {
+                  // Responder either finished media setup after an earlier reset, requested an ICE restart,
+                  // or recreated its PeerConnection: send a fresh offer with iceRestart so both sides converge.
+                  void restartIceRef.current();
+                }
               }
             }
             return;

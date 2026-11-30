@@ -112,5 +112,30 @@ describe('useWebRTC Signaling & Lifecycle Contracts', () => {
     }
     expect(processedSignalId).toBe(3);
   });
+
+  it('rejects stale WEBRTC_SIGNAL frames from a previous room when roomId is attached by the backend', () => {
+    const activeRoomId = 'room_1on1_current_200';
+    const incomingFromPreviousRoom = {
+      type: 'WEBRTC_SIGNAL' as const,
+      roomId: 'room_1on1_stale_100',
+      signal: { type: 'offer', sdp: 'v=0-stale' },
+    };
+    const incomingFromCurrentRoom = {
+      type: 'WEBRTC_SIGNAL' as const,
+      roomId: 'room_1on1_current_200',
+      signal: { type: 'offer', sdp: 'v=0-current' },
+    };
+
+    const accepted: any[] = [];
+    for (const msg of [incomingFromPreviousRoom, incomingFromCurrentRoom]) {
+      if (msg.roomId && activeRoomId && msg.roomId !== activeRoomId) {
+        continue;
+      }
+      accepted.push(msg.signal);
+    }
+
+    expect(accepted).toHaveLength(1);
+    expect(accepted[0].sdp).toBe('v=0-current');
+  });
 });
 

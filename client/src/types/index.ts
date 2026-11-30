@@ -210,6 +210,7 @@ export type ClientMessage =
   | { type: 'BLOCK_USER' }
   | { type: 'block_partner'; blockerId: string; blockedId: string; reason: string }
   | { type: 'WEBRTC_SIGNAL'; roomId?: string; signal: any }
+  | { type: 'WEBRTC_DIAGNOSTIC'; roomId?: string; stage: string; details?: Record<string, string | number | boolean | null> }
   | { type: 'VOICE_TRANSCRIPT'; text: string; language: string; isFinal: boolean; id?: string; timestamp?: number }
   | { type: 'MESSAGE_READ'; messageId: string }
   | { type: 'GET_EXPLORE_DATA' }
@@ -266,7 +267,7 @@ export type ServerMessage =
   | { type: 'PARTNER_RECONNECTED'; roomId: string }
   | { type: 'PARTNER_LEFT'; reason: 'skipped' | 'ended' | 'disconnected' | 'reported' | 'blocked' }
   | { type: 'PONG'; timestamp: number }
-  | { type: 'WEBRTC_SIGNAL'; signal: any }
+  | { type: 'WEBRTC_SIGNAL'; roomId?: string; signal: any }
   | { type: 'VOICE_TRANSCRIPT'; id: string; text: string; language: string; isFinal: boolean; senderSessionId: string; timestamp: number }
   | { type: 'RECEIVE_1ON1_MESSAGE'; id: string; text: string; sender: 'self' | 'peer'; timestamp: number }
   | { type: 'PAD_UPDATE'; content: string; language: string; senderSessionId: string }

@@ -575,7 +575,10 @@ export default function App() {
           break;
 
         case 'WEBRTC_SIGNAL':
-          enqueueIncomingSignal(msg.signal, active1on1Ref.current?.roomId);
+          if (msg.roomId && active1on1Ref.current?.roomId && msg.roomId !== active1on1Ref.current.roomId) {
+            break;
+          }
+          enqueueIncomingSignal(msg.signal, msg.roomId || active1on1Ref.current?.roomId);
           break;
 
         case 'RECEIVE_1ON1_MESSAGE':

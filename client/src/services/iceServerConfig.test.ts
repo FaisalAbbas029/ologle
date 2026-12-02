@@ -9,22 +9,26 @@ describe('iceServerConfig', () => {
     expect(servers.some((s) => typeof s.urls === 'string' && s.urls.includes('stun:stun.l.google.com:19302'))).toBe(true);
   });
 
-  it('guarantees all fallback ICE server entries conform to RTCIceServer structure and include port 3478 STUN', () => {
+  it('guarantees fallback ICE server entries contain exactly the 3 verified STUN servers', () => {
     const servers = getFallbackIceServers();
     const allUrls: string[] = [];
     for (const server of servers) {
       if (typeof server.urls === 'string') {
-        expect(server.urls).toMatch(/^stun:/);
+        expect(server.urls).toMatch(/^stun:[a-z0-9.-]+(:\d+)?$/i);
         allUrls.push(server.urls);
       } else if (Array.isArray(server.urls)) {
         for (const url of server.urls) {
-          expect(url).toMatch(/^stun:/);
+          expect(url).toMatch(/^stun:[a-z0-9.-]+(:\d+)?$/i);
           allUrls.push(url);
         }
       }
     }
-    expect(allUrls.some((u) => u.includes(':3478'))).toBe(true);
-    expect(allUrls.some((u) => u.includes(':19302'))).toBe(true);
+    expect(allUrls).toHaveLength(3);
+    expect(allUrls).toEqual([
+      'stun:stun.l.google.com:19302',
+      'stun:stun1.l.google.com:19302',
+      'stun:stun.cloudflare.com:3478',
+    ]);
   });
 
   it('supports relay-only testing mode via URL query parameter or localStorage', () => {

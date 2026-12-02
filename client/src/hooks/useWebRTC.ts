@@ -252,7 +252,7 @@ export const useWebRTC = ({
   const ignoreOfferRef = useRef(false);
   const iceRestartInProgressRef = useRef(false);
   const disconnectTimerRef = useRef<number | null>(null);
-  const disconnectDebounceTimerRef = useRef<number | null>(null);
+  const disconnectDebouncerRef = useRef<ReturnType<typeof createDisconnectDebouncer> | null>(null);
   const connectionTimeoutRef = useRef<number | null>(null);
   const offerRetransmitTimerRef = useRef<number | null>(null);
   const statsIntervalRef = useRef<number | null>(null);
@@ -499,10 +499,8 @@ export const useWebRTC = ({
 
       if (generation !== peerConnectionGenerationRef.current) return null;
 
-      if (disconnectDebounceTimerRef.current !== null) {
-        window.clearTimeout(disconnectDebounceTimerRef.current);
-        disconnectDebounceTimerRef.current = null;
-      }
+      disconnectDebouncerRef.current?.cancel();
+      disconnectDebouncerRef.current = null;
 
       const effectivePolicy = iceTransportPolicy || resolveIceTransportPolicy();
       const pc = new RTCPeerConnection({
@@ -737,10 +735,7 @@ export const useWebRTC = ({
           window.clearTimeout(disconnectTimerRef.current);
           disconnectTimerRef.current = null;
         }
-        if (disconnectDebounceTimerRef.current !== null) {
-          window.clearTimeout(disconnectDebounceTimerRef.current);
-          disconnectDebounceTimerRef.current = null;
-        }
+        disconnectDebouncerRef.current?.cancel();
         if (offerRetransmitTimerRef.current !== null) {
           window.clearTimeout(offerRetransmitTimerRef.current);
           offerRetransmitTimerRef.current = null;
@@ -770,10 +765,7 @@ export const useWebRTC = ({
 
       const restartIce = async () => {
         if (pcRef.current !== pc || iceRestartInProgressRef.current) return;
-        if (disconnectDebounceTimerRef.current !== null) {
-          window.clearTimeout(disconnectDebounceTimerRef.current);
-          disconnectDebounceTimerRef.current = null;
-        }
+        disconnectDebouncerRef.current?.cancel();
 
         // If a local offer was already created while the signaling socket was reconnecting, re-send it
         if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
@@ -958,28 +950,27 @@ export const useWebRTC = ({
         void logSelectedCandidatePair();
       };
 
-      const clearDisconnectDebounce = () => {
-        if (disconnectDebounceTimerRef.current !== null) {
-          window.clearTimeout(disconnectDebounceTimerRef.current);
-          disconnectDebounceTimerRef.current = null;
+      const disconnectDebouncer = createDisconnectDebouncer(() => {
+        if (
+          pcRef.current === pc &&
+          pc.connectionState !== 'connected' &&
+          pc.iceConnectionState !== 'connected' &&
+          pc.iceConnectionState !== 'completed'
+        ) {
+          previousConnectionStateRef.current = 'reconnecting';
+          setConnectionState('reconnecting');
+          scheduleAutoRecovery();
         }
+      }, DISCONNECT_DEBOUNCE_MS);
+      disconnectDebouncerRef.current = disconnectDebouncer;
+
+      const clearDisconnectDebounce = () => {
+        disconnectDebouncer.cancel();
       };
 
       const scheduleDisconnectedRecovery = () => {
-        if (disconnectDebounceTimerRef.current !== null || iceRetryTimerRef.current !== null) return;
-        disconnectDebounceTimerRef.current = window.setTimeout(() => {
-          disconnectDebounceTimerRef.current = null;
-          if (
-            pcRef.current === pc &&
-            pc.connectionState !== 'connected' &&
-            pc.iceConnectionState !== 'connected' &&
-            pc.iceConnectionState !== 'completed'
-          ) {
-            previousConnectionStateRef.current = 'reconnecting';
-            setConnectionState('reconnecting');
-            scheduleAutoRecovery();
-          }
-        }, DISCONNECT_DEBOUNCE_MS);
+        if (iceRetryTimerRef.current !== null) return;
+        disconnectDebouncer.schedule();
       };
 
       pc.onconnectionstatechange = () => {
@@ -1442,10 +1433,8 @@ export const useWebRTC = ({
         window.clearTimeout(disconnectTimerRef.current);
         disconnectTimerRef.current = null;
       }
-      if (disconnectDebounceTimerRef.current !== null) {
-        window.clearTimeout(disconnectDebounceTimerRef.current);
-        disconnectDebounceTimerRef.current = null;
-      }
+      disconnectDebouncerRef.current?.cancel();
+      disconnectDebouncerRef.current = null;
       if (offerRetransmitTimerRef.current !== null) {
         window.clearTimeout(offerRetransmitTimerRef.current);
         offerRetransmitTimerRef.current = null;
@@ -1671,6 +1660,8 @@ export const useWebRTC = ({
       window.clearTimeout(disconnectTimerRef.current);
       disconnectTimerRef.current = null;
     }
+    disconnectDebouncerRef.current?.cancel();
+    disconnectDebouncerRef.current = null;
     if (offerRetransmitTimerRef.current !== null) {
       window.clearTimeout(offerRetransmitTimerRef.current);
       offerRetransmitTimerRef.current = null;

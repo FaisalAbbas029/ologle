@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { ChatMessage, Active1on1Room } from '../types/index.ts';
-import { useWebRTC } from '../hooks/useWebRTC.ts';
+import { useWebRTC, createStunAutoSkipController } from '../hooks/useWebRTC.ts';
 import { useLiveSpeechRecognition } from '../hooks/useLiveSpeechRecognition.ts';
 import { LiveSubtitleOverlay, SubtitleData } from './LiveSubtitleOverlay.tsx';
 import { ChatMessageBubble } from './ChatMessageBubble.tsx';
@@ -440,6 +440,35 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
     [onUpdateMessage]
   );
 
+  // STUN-only fast-fail auto-rematch controller (in-memory only; OneToOneChatView stays mounted across matches in App.tsx)
+  const stunAutoSkipControllerRef = useRef(createStunAutoSkipController());
+  const [stunStatusMessage, setStunStatusMessage] = useState<string | null>(null);
+  const currentRoomIdRef = useRef(room.roomId);
+  currentRoomIdRef.current = room.roomId;
+  const partnerLeftReasonRef = useRef(partnerLeftReason);
+  partnerLeftReasonRef.current = partnerLeftReason;
+  const userSkippedRoomRef = useRef<string | null>(null);
+  const onNextPersonRef = useRef(onNextPerson);
+  onNextPersonRef.current = onNextPerson;
+
+  const handleManualNextPerson = useCallback(() => {
+    userSkippedRoomRef.current = currentRoomIdRef.current;
+    stunAutoSkipControllerRef.current.cancelPending();
+    setStunStatusMessage(null);
+    onNextPersonRef.current();
+  }, []);
+
+  const handleStunOnlyInitialFailure = useCallback((failedRoomId: string) => {
+    stunAutoSkipControllerRef.current.handleFailure(failedRoomId, {
+      getCurrentRoomId: () => currentRoomIdRef.current,
+      hasPartnerLeft: () => Boolean(partnerLeftReasonRef.current),
+      hasUserSkipped: () => userSkippedRoomRef.current === failedRoomId,
+      isOffline: () => typeof navigator !== 'undefined' && navigator.onLine === false,
+      onAutoSkip: () => onNextPersonRef.current(),
+      onStatusMessage: setStunStatusMessage,
+    });
+  }, []);
+
   // WebRTC Hook for Live Video & Audio Streaming
   const {
     localVideoRef,
@@ -473,7 +502,35 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
     onSendSignal,
     incomingSignal,
     autoStart: sessionMode !== 'messaging',
+    onStunOnlyInitialFailure: handleStunOnlyInitialFailure,
   });
+
+  // Reset consecutive STUN-only failure counter after any successful connection
+  useEffect(() => {
+    if (connectionState === 'connected') {
+      stunAutoSkipControllerRef.current.handleConnected(setStunStatusMessage);
+    }
+  }, [connectionState]);
+
+  // Cancel any pending auto-skip on room change, partner leaving, or unmount
+  useEffect(() => {
+    stunAutoSkipControllerRef.current.cancelPending();
+    if (room.roomId !== userSkippedRoomRef.current) {
+      userSkippedRoomRef.current = null;
+    }
+    if (room.roomId !== 'queue-waiting') {
+      setStunStatusMessage(null);
+    }
+    return () => {
+      stunAutoSkipControllerRef.current.cancelPending();
+    };
+  }, [room.roomId]);
+
+  useEffect(() => {
+    if (partnerLeftReason) {
+      stunAutoSkipControllerRef.current.cancelPending();
+    }
+  }, [partnerLeftReason]);
 
   // Re-sync video element srcObject on responsive layout transitions (mobile <-> tablet <-> desktop)
   useEffect(() => {
@@ -1377,7 +1434,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
                         : connectionState === 'offline'
                         ? 'Connection interrupted • Waiting for network...'
                         : connectionState === 'failed' && isExhausted
-                        ? 'Connection failed'
+                        ? (stunStatusMessage || 'Connection failed')
                         : connectionState === 'requesting_media'
                         ? 'Connecting media...'
                         : !room.partnerVisitorId
@@ -1420,7 +1477,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={onNextPerson}
+                        onClick={handleManualNextPerson}
                         className="px-3 py-1 rounded-lg bg-gradient-to-r from-[#EC5E27] to-[#FF5500] text-[11px] font-bold text-white shadow-md transition-colors cursor-pointer"
                       >
                         {t('call.next', 'Next')}
@@ -1522,7 +1579,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
                       : connectionState === 'offline'
                       ? 'Connection interrupted • Waiting for network...'
                       : connectionState === 'failed' && isExhausted
-                      ? 'Connection failed'
+                      ? (stunStatusMessage || 'Connection failed')
                       : connectionState === 'requesting_media'
                       ? 'Connecting media...'
                       : !room.partnerVisitorId
@@ -2040,7 +2097,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onNextPerson}
+                  onClick={handleManualNextPerson}
                   className="px-3 py-1 rounded-lg bg-gradient-to-r from-[#EC5E27] to-[#FF5500] text-[11px] font-bold text-white shadow-md transition-colors cursor-pointer"
                 >
                   {t('call.next', 'Next')}
@@ -2114,7 +2171,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
                   <User className="w-6 h-6" />
                 )}
               </div>
-              <p className="text-xs font-semibold text-white truncate max-w-[240px]">
+              <p className={`text-xs font-semibold text-white max-w-[260px] ${stunStatusMessage ? 'whitespace-normal text-center leading-snug' : 'truncate'}`}>
                 {!room.partnerVisitorId
                   ? t('call.searchingPeer', 'Searching peer...')
                   : partnerLeftReason
@@ -2128,7 +2185,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
                   : connectionState === 'offline'
                   ? 'Connection interrupted • Waiting for network...'
                   : connectionState === 'failed' && isExhausted
-                  ? 'Connection could not be recovered automatically'
+                  ? (stunStatusMessage || 'Connection could not be recovered automatically')
                   : connectionState === 'requesting_media'
                   ? t('call.connectingMedia', 'Connecting media...')
                   : connectionState === 'connected'
@@ -2157,7 +2214,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={onNextPerson}
+                    onClick={handleManualNextPerson}
                     className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-all cursor-pointer"
                   >
                     Find Next Match
@@ -2561,7 +2618,7 @@ export const OneToOneChatView: React.FC<OneToOneChatViewProps> = ({
             </div>
             <button
               type="button"
-              onClick={onNextPerson}
+              onClick={handleManualNextPerson}
               className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#EC5E27] to-[#FF5500] hover:from-[#D94E1A] hover:to-[#EC5E27] text-white font-bold text-xs flex items-center justify-center gap-1.5 mx-auto shadow-md cursor-pointer"
             >
               <span>{t('call.nextEsc', 'Next (Esc)')}</span>

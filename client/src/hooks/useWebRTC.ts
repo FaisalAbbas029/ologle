@@ -21,6 +21,7 @@ interface UseWebRTCOptions {
   incomingSignal: { signal: any; id: number; queue?: QueuedWebRTCSignal[] } | null;
   autoStart?: boolean;
   iceTransportPolicy?: RTCIceTransportPolicy;
+  onStunOnlyInitialFailure?: (failedRoomId: string) => void;
 }
 
 export type WebRTCConnectionState =
@@ -58,6 +59,81 @@ const TELEMETRY_STAGES = new Set([
 ]);
 
 export const DISCONNECT_DEBOUNCE_MS = 3500;
+export const STUN_ONLY_INITIAL_TIMEOUT_MS = 15_000;
+export const STUN_ONLY_RESTART_TIMEOUT_MS = 10_000;
+export const STUN_ONLY_AUTO_SKIP_DELAY_MS = 1_500;
+export const STUN_ONLY_MAX_CONSECUTIVE_SKIPS = 3;
+
+export const STUN_ONLY_MESSAGES = {
+  autoSkipping: 'Could not connect directly. Finding a new partner...',
+  networkBlocked: 'Direct connection failed. Try switching between Wi-Fi and mobile data.',
+  offline: 'Connection interrupted • Waiting for network...',
+} as const;
+
+export interface StunAutoSkipContext {
+  getCurrentRoomId: () => string;
+  hasPartnerLeft: () => boolean;
+  hasUserSkipped: () => boolean;
+  isOffline: () => boolean;
+  onAutoSkip: () => void;
+  onStatusMessage: (message: string | null) => void;
+}
+
+export function createStunAutoSkipController(
+  delayMs = STUN_ONLY_AUTO_SKIP_DELAY_MS,
+  maxConsecutiveSkips = STUN_ONLY_MAX_CONSECUTIVE_SKIPS,
+  setTimer: (fn: () => void, ms: number) => number = (fn, ms) => window.setTimeout(fn, ms),
+  clearTimer: (id: number) => void = (id) => window.clearTimeout(id)
+) {
+  let consecutiveFailures = 0;
+  let pendingTimerId: number | null = null;
+
+  const cancelPending = () => {
+    if (pendingTimerId !== null) {
+      clearTimer(pendingTimerId);
+      pendingTimerId = null;
+    }
+  };
+
+  return {
+    handleFailure: (failedRoomId: string, ctx: StunAutoSkipContext) => {
+      if (ctx.isOffline()) {
+        cancelPending();
+        ctx.onStatusMessage(STUN_ONLY_MESSAGES.offline);
+        return 'offline' as const;
+      }
+      if (ctx.getCurrentRoomId() !== failedRoomId || ctx.hasPartnerLeft() || ctx.hasUserSkipped()) {
+        return 'ignored' as const;
+      }
+      cancelPending();
+      consecutiveFailures += 1;
+      if (consecutiveFailures > maxConsecutiveSkips) {
+        ctx.onStatusMessage(STUN_ONLY_MESSAGES.networkBlocked);
+        return 'capped' as const;
+      }
+      ctx.onStatusMessage(STUN_ONLY_MESSAGES.autoSkipping);
+      pendingTimerId = setTimer(() => {
+        pendingTimerId = null;
+        if (ctx.isOffline()) {
+          ctx.onStatusMessage(STUN_ONLY_MESSAGES.offline);
+          return;
+        }
+        if (ctx.getCurrentRoomId() !== failedRoomId || ctx.hasPartnerLeft() || ctx.hasUserSkipped()) {
+          return;
+        }
+        ctx.onAutoSkip();
+      }, delayMs);
+      return 'scheduled' as const;
+    },
+    handleConnected: (onStatusMessage: (message: string | null) => void) => {
+      cancelPending();
+      consecutiveFailures = 0;
+      onStatusMessage(null);
+    },
+    cancelPending,
+    getConsecutiveFailures: () => consecutiveFailures,
+  };
+}
 
 export function createDisconnectDebouncer(
   onTrigger: () => void,
@@ -94,7 +170,7 @@ function logWebRTC(event: string, details: Record<string, string | number | bool
         stage: event,
         details,
       });
-    } catch {}
+    } catch { }
   }
 }
 
@@ -212,6 +288,7 @@ export const useWebRTC = ({
   incomingSignal,
   autoStart = true,
   iceTransportPolicy,
+  onStunOnlyInitialFailure,
 }: UseWebRTCOptions) => {
   const [connectionState, setConnectionState] = useState<WebRTCConnectionState>('idle');
   const [isCameraOn, setIsCameraOn] = useState(mediaMode === 'video');
@@ -254,6 +331,13 @@ export const useWebRTC = ({
   const disconnectTimerRef = useRef<number | null>(null);
   const disconnectDebouncerRef = useRef<ReturnType<typeof createDisconnectDebouncer> | null>(null);
   const connectionTimeoutRef = useRef<number | null>(null);
+  const startConnectionTimeoutRef = useRef<((timeoutMs?: number) => void) | null>(null);
+  const relayAvailableRef = useRef<boolean>(true);
+  const hasConnectedInRoomRef = useRef<boolean>(false);
+  const stunInitialTimerStartedRef = useRef<boolean>(false);
+  const stunFailureReportedRoomRef = useRef<string | null>(null);
+  const onStunOnlyInitialFailureRef = useRef(onStunOnlyInitialFailure);
+  onStunOnlyInitialFailureRef.current = onStunOnlyInitialFailure;
   const offerRetransmitTimerRef = useRef<number | null>(null);
   const statsIntervalRef = useRef<number | null>(null);
   const iceRetryAttemptRef = useRef<number>(0);
@@ -486,6 +570,7 @@ export const useWebRTC = ({
       try {
         const config = await fetchIceServerConfig();
         iceServers = config.iceServers;
+        relayAvailableRef.current = Boolean(config.relayAvailable);
         if (!config.relayAvailable) {
           logWebRTC('turn.unavailable', {
             roomId,
@@ -494,11 +579,13 @@ export const useWebRTC = ({
         }
       } catch (error) {
         console.error('[webrtc]', { event: 'ice-config.failed', error });
+        relayAvailableRef.current = false;
         iceServers = getFallbackIceServers();
       }
 
       if (generation !== peerConnectionGenerationRef.current) return null;
 
+      stunInitialTimerStartedRef.current = false;
       disconnectDebouncerRef.current?.cancel();
       disconnectDebouncerRef.current = null;
 
@@ -745,14 +832,16 @@ export const useWebRTC = ({
       const MAX_RECONNECT_ATTEMPTS = 5;
       const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 12000];
 
-      const startConnectionTimeout = (timeoutMs = 15_000) => {
+      const startConnectionTimeout = (timeoutMs = STUN_ONLY_INITIAL_TIMEOUT_MS) => {
         if (connectionTimeoutRef.current !== null) {
           window.clearTimeout(connectionTimeoutRef.current);
         }
-        // Give 15 seconds for initial connection (plus a 6s extension if actively ICE checking across high-latency networks)
+        const isStunOnlyInitial = !relayAvailableRef.current && !hasConnectedInRoomRef.current;
+        // Give 15 seconds for initial connection (plus a 6s extension when TURN is available or after prior connect)
         connectionTimeoutRef.current = window.setTimeout(() => {
+          connectionTimeoutRef.current = null;
           if (pcRef.current === pc && pc.connectionState !== 'connected') {
-            if (pc.iceConnectionState === 'checking' && timeoutMs === 15_000) {
+            if (!isStunOnlyInitial && pc.iceConnectionState === 'checking' && timeoutMs === STUN_ONLY_INITIAL_TIMEOUT_MS) {
               logWebRTC('peer.connection.checking-extended', { roomId, state: pc.connectionState });
               startConnectionTimeout(6_000);
               return;
@@ -762,10 +851,15 @@ export const useWebRTC = ({
           }
         }, timeoutMs);
       };
+      startConnectionTimeoutRef.current = startConnectionTimeout;
 
       const restartIce = async () => {
         if (pcRef.current !== pc || iceRestartInProgressRef.current) return;
         disconnectDebouncerRef.current?.cancel();
+        const restartTimeoutMs =
+          !relayAvailableRef.current && !hasConnectedInRoomRef.current
+            ? STUN_ONLY_RESTART_TIMEOUT_MS
+            : STUN_ONLY_INITIAL_TIMEOUT_MS;
 
         // If a local offer was already created while the signaling socket was reconnecting, re-send it
         if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
@@ -784,7 +878,7 @@ export const useWebRTC = ({
         if (!isInitiatorRef.current) {
           previousConnectionStateRef.current = 'reconnecting';
           setConnectionState('reconnecting');
-          startConnectionTimeout();
+          startConnectionTimeout(restartTimeoutMs);
           const sent = onSendSignalRef.current({ type: 'peer_ready', iceRestart: true });
           logWebRTC('ice.restart.requested-from-initiator', { roomId, sent: sent !== false });
           return;
@@ -798,7 +892,7 @@ export const useWebRTC = ({
         candidatePairLogged = false;
         previousConnectionStateRef.current = 'reconnecting';
         setConnectionState('reconnecting');
-        startConnectionTimeout();
+        startConnectionTimeout(restartTimeoutMs);
         try {
           const offer = await pc.createOffer({ iceRestart: true });
           await pc.setLocalDescription(offer);
@@ -844,7 +938,11 @@ export const useWebRTC = ({
         setIsIceRestarting(true);
         previousConnectionStateRef.current = 'reconnecting';
         setConnectionState('reconnecting');
+        // For STUN-only initial attempts, delay the 15s timer until setRemoteDescription completes or ICE enters 'checking'
+      // so permission prompts and signaling wait do not consume the connection budget.
+      if (relayAvailableRef.current || hasConnectedInRoomRef.current) {
         startConnectionTimeout();
+      }
 
         try {
           const stream = localStreamRef.current;
@@ -853,7 +951,7 @@ export const useWebRTC = ({
           clearIceServerConfigCache();
           logWebRTC('recovery.recreating-pc', { roomId, attempt: iceRetryAttemptRef.current });
           if (pcRef.current) {
-            try { pcRef.current.close(); } catch {}
+            try { pcRef.current.close(); } catch { }
             pcRef.current = null;
           }
 
@@ -883,6 +981,34 @@ export const useWebRTC = ({
         }
 
         const attempt = iceRetryAttemptRef.current;
+
+        // STUN-only fast-fail budget (~25s total): 15s initial attempt -> 1 ICE restart (10s) -> fail & auto-rematch.
+        // When TURN is available (relayAvailable === true) or the call already connected once, keep 5-attempt recovery.
+        if (!relayAvailableRef.current && !hasConnectedInRoomRef.current) {
+          if (attempt === 0) {
+            iceRetryAttemptRef.current = 1;
+            setIsExhausted(false);
+            setReconnectAttempt(1);
+            previousConnectionStateRef.current = 'reconnecting';
+            setConnectionState('reconnecting');
+            logWebRTC('recovery.scheduled', { roomId, attempt: 1, delay: 0 });
+            void restartIce();
+            startConnectionTimeout(STUN_ONLY_RESTART_TIMEOUT_MS);
+            return;
+          }
+
+          clearConnectionTimers();
+          logWebRTC('recovery.exhausted', { roomId, attempts: attempt, stunOnlyFastFail: true });
+          setIsExhausted(true);
+          previousConnectionStateRef.current = 'failed';
+          setConnectionState('failed');
+          if (stunFailureReportedRoomRef.current !== roomId) {
+            stunFailureReportedRoomRef.current = roomId;
+            onStunOnlyInitialFailureRef.current?.(roomId);
+          }
+          return;
+        }
+
         if (attempt >= MAX_RECONNECT_ATTEMPTS) {
           logWebRTC('recovery.exhausted', { roomId, attempts: attempt });
           setIsExhausted(true);
@@ -929,6 +1055,7 @@ export const useWebRTC = ({
           window.clearTimeout(iceRetryTimerRef.current);
           iceRetryTimerRef.current = null;
         }
+        hasConnectedInRoomRef.current = true;
         iceRetryAttemptRef.current = 0;
         setReconnectAttempt(0);
         setIsExhausted(false);
@@ -1010,6 +1137,15 @@ export const useWebRTC = ({
           if (previousConnectionStateRef.current !== 'reconnecting') {
             setConnectionState('connecting');
           }
+          if (
+            !relayAvailableRef.current &&
+            !hasConnectedInRoomRef.current &&
+            !stunInitialTimerStartedRef.current &&
+            connectionTimeoutRef.current === null
+          ) {
+            stunInitialTimerStartedRef.current = true;
+            startConnectionTimeout(STUN_ONLY_INITIAL_TIMEOUT_MS);
+          }
         } else if (state === 'disconnected') {
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
             clearDisconnectDebounce();
@@ -1083,7 +1219,7 @@ export const useWebRTC = ({
               const params = videoSender.getParameters();
               if (params.encodings && params.encodings[0] && params.encodings[0].maxBitrate !== 250_000) {
                 params.encodings[0].maxBitrate = 250_000;
-                void videoSender.setParameters(params).catch(() => {});
+                void videoSender.setParameters(params).catch(() => { });
               }
             }
           } else if (rtt !== null && rtt < 0.300 && (packetLossRate === null || packetLossRate < 0.03)) {
@@ -1097,14 +1233,18 @@ export const useWebRTC = ({
               const params = videoSender.getParameters();
               if (params.encodings && params.encodings[0] && params.encodings[0].maxBitrate === 250_000) {
                 params.encodings[0].maxBitrate = 1_200_000;
-                void videoSender.setParameters(params).catch(() => {});
+                void videoSender.setParameters(params).catch(() => { });
               }
             }
           }
-        } catch {}
+        } catch { }
       }, 3500);
 
-      startConnectionTimeout();
+      // For STUN-only initial attempts, delay the 15s timer until setRemoteDescription completes or ICE enters 'checking'
+      // so permission prompts and signaling wait do not consume the connection budget.
+      if (relayAvailableRef.current || hasConnectedInRoomRef.current) {
+        startConnectionTimeout();
+      }
 
       if (isInitiatorRef.current) {
         makingOfferRef.current = true;
@@ -1327,6 +1467,15 @@ export const useWebRTC = ({
             if (generation !== peerConnectionGenerationRef.current) return;
             ignoreOfferRef.current = false;
             logWebRTC('sdp.offer.received', { roomId });
+            if (
+              !relayAvailableRef.current &&
+              !hasConnectedInRoomRef.current &&
+              !stunInitialTimerStartedRef.current &&
+              connectionTimeoutRef.current === null
+            ) {
+              stunInitialTimerStartedRef.current = true;
+              startConnectionTimeoutRef.current?.(STUN_ONLY_INITIAL_TIMEOUT_MS);
+            }
           } else {
             if (
               currentPc.remoteDescription?.type === 'answer' &&
@@ -1349,6 +1498,15 @@ export const useWebRTC = ({
             if (generation !== peerConnectionGenerationRef.current) return;
             ignoreOfferRef.current = false;
             logWebRTC('sdp.answer.received', { roomId });
+            if (
+              !relayAvailableRef.current &&
+              !hasConnectedInRoomRef.current &&
+              !stunInitialTimerStartedRef.current &&
+              connectionTimeoutRef.current === null
+            ) {
+              stunInitialTimerStartedRef.current = true;
+              startConnectionTimeoutRef.current?.(STUN_ONLY_INITIAL_TIMEOUT_MS);
+            }
           }
 
           const queuedCandidates = iceCandidatesQueue.current.splice(0);
@@ -1421,6 +1579,10 @@ export const useWebRTC = ({
       settingRemoteAnswerRef.current = false;
       ignoreOfferRef.current = false;
       iceRestartInProgressRef.current = false;
+      hasConnectedInRoomRef.current = false;
+      stunInitialTimerStartedRef.current = false;
+      stunFailureReportedRoomRef.current = null;
+      startConnectionTimeoutRef.current = null;
       if (remoteVideoCleanupRef.current) {
         remoteVideoCleanupRef.current();
         remoteVideoCleanupRef.current = null;
@@ -1499,7 +1661,7 @@ export const useWebRTC = ({
             setIsCameraOn(true);
             if (localVideoRef.current) {
               localVideoRef.current.srcObject = stream;
-              localVideoRef.current.play().catch(() => {});
+              localVideoRef.current.play().catch(() => { });
             }
           }
         }
@@ -1519,7 +1681,7 @@ export const useWebRTC = ({
     setIsCameraOn(nextState);
 
     if (nextState && localVideoRef.current) {
-      localVideoRef.current.play().catch(() => {});
+      localVideoRef.current.play().catch(() => { });
     }
   }, [isCameraOn, mediaError, mediaMode, startLocalMedia]);
 
@@ -1616,7 +1778,7 @@ export const useWebRTC = ({
 
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = currentStream || newVideoStream;
-        localVideoRef.current.play().catch(() => {});
+        localVideoRef.current.play().catch(() => { });
       }
 
       // 5. Stop the old video track only after the new track is successfully installed
@@ -1671,6 +1833,10 @@ export const useWebRTC = ({
       iceRetryTimerRef.current = null;
     }
     iceRetryAttemptRef.current = 0;
+    hasConnectedInRoomRef.current = false;
+    stunInitialTimerStartedRef.current = false;
+    stunFailureReportedRoomRef.current = null;
+    startConnectionTimeoutRef.current = null;
     setReconnectAttempt(0);
     setIsExhausted(false);
     setIsIceRestarting(false);
@@ -1719,6 +1885,7 @@ export const useWebRTC = ({
   const manualReconnect = useCallback(() => {
     logWebRTC('manual.reconnect-invoked', { roomId });
     iceRetryAttemptRef.current = 0;
+    stunFailureReportedRoomRef.current = null;
     setReconnectAttempt(0);
     setIsExhausted(false);
     autoRecoveryRef.current();

@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createDisconnectDebouncer,
+  createStunAutoSkipController,
   DISCONNECT_DEBOUNCE_MS,
+  STUN_ONLY_AUTO_SKIP_DELAY_MS,
+  STUN_ONLY_MAX_CONSECUTIVE_SKIPS,
+  STUN_ONLY_MESSAGES,
   type WebRTCConnectionState,
 } from './useWebRTC.ts';
 
@@ -224,5 +228,205 @@ describe('useWebRTC Disconnect Debounce (Change #3)', () => {
     expect(startRecovery).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('useWebRTC STUN-Only Auto-Skip Controller (Change #2)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const makeController = () =>
+    createStunAutoSkipController(
+      STUN_ONLY_AUTO_SKIP_DELAY_MS,
+      STUN_ONLY_MAX_CONSECUTIVE_SKIPS,
+      (fn, ms) => setTimeout(fn, ms) as unknown as number,
+      (id) => clearTimeout(id)
+    );
+
+  it('allows 3 consecutive auto-skips and caps on the 4th failure with the network message', () => {
+    const controller = makeController();
+    const onAutoSkip = vi.fn();
+    const onStatusMessage = vi.fn();
+
+    for (let i = 1; i <= 3; i++) {
+      const roomId = `room_${i}`;
+      const result = controller.handleFailure(roomId, {
+        getCurrentRoomId: () => roomId,
+        hasPartnerLeft: () => false,
+        hasUserSkipped: () => false,
+        isOffline: () => false,
+        onAutoSkip,
+        onStatusMessage,
+      });
+      expect(result).toBe('scheduled');
+      expect(onStatusMessage).toHaveBeenLastCalledWith(STUN_ONLY_MESSAGES.autoSkipping);
+      vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS);
+      expect(onAutoSkip).toHaveBeenCalledTimes(i);
+    }
+
+    // 4th consecutive failure must stop auto-skipping and show the network message
+    const fourth = controller.handleFailure('room_4', {
+      getCurrentRoomId: () => 'room_4',
+      hasPartnerLeft: () => false,
+      hasUserSkipped: () => false,
+      isOffline: () => false,
+      onAutoSkip,
+      onStatusMessage,
+    });
+    expect(fourth).toBe('capped');
+    expect(onStatusMessage).toHaveBeenLastCalledWith(STUN_ONLY_MESSAGES.networkBlocked);
+    expect(STUN_ONLY_MESSAGES.networkBlocked).toBe(
+      'Direct connection failed. Try switching between Wi-Fi and mobile data.'
+    );
+    vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS * 2);
+    expect(onAutoSkip).toHaveBeenCalledTimes(3);
+  });
+
+  it('resets the consecutive failure counter after any successful connection', () => {
+    const controller = makeController();
+    const onAutoSkip = vi.fn();
+    const onStatusMessage = vi.fn();
+
+    // 3 failures -> 3 skips
+    for (let i = 1; i <= 3; i++) {
+      const roomId = `room_${i}`;
+      controller.handleFailure(roomId, {
+        getCurrentRoomId: () => roomId,
+        hasPartnerLeft: () => false,
+        hasUserSkipped: () => false,
+        isOffline: () => false,
+        onAutoSkip,
+        onStatusMessage,
+      });
+      vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS);
+    }
+    expect(controller.getConsecutiveFailures()).toBe(3);
+
+    // Successful connection resets counter to 0
+    controller.handleConnected(onStatusMessage);
+    expect(controller.getConsecutiveFailures()).toBe(0);
+    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+
+    // Next failure starts fresh at 1 (schedules auto-skip instead of capping)
+    const nextResult = controller.handleFailure('room_after_success', {
+      getCurrentRoomId: () => 'room_after_success',
+      hasPartnerLeft: () => false,
+      hasUserSkipped: () => false,
+      isOffline: () => false,
+      onAutoSkip,
+      onStatusMessage,
+    });
+    expect(nextResult).toBe('scheduled');
+    vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS);
+    expect(onAutoSkip).toHaveBeenCalledTimes(4);
+  });
+
+  it('ignores stale room failures and does not skip a newer match', () => {
+    const controller = makeController();
+    const onAutoSkip = vi.fn();
+    const onStatusMessage = vi.fn();
+    let currentRoomId = 'room_new';
+
+    // Immediate stale room check
+    const staleImmediate = controller.handleFailure('room_old', {
+      getCurrentRoomId: () => currentRoomId,
+      hasPartnerLeft: () => false,
+      hasUserSkipped: () => false,
+      isOffline: () => false,
+      onAutoSkip,
+      onStatusMessage,
+    });
+    expect(staleImmediate).toBe('ignored');
+    expect(controller.getConsecutiveFailures()).toBe(0);
+
+    // Room changes during the 1.5s delay before timer fires
+    controller.handleFailure('room_new', {
+      getCurrentRoomId: () => currentRoomId,
+      hasPartnerLeft: () => false,
+      hasUserSkipped: () => false,
+      isOffline: () => false,
+      onAutoSkip,
+      onStatusMessage,
+    });
+    currentRoomId = 'room_newer';
+    vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS);
+    expect(onAutoSkip).not.toHaveBeenCalled();
+  });
+
+  it('does nothing if partner already left or leaves during the skip delay', () => {
+    const controller = makeController();
+    const onAutoSkip = vi.fn();
+    const onStatusMessage = vi.fn();
+    let partnerLeft = true;
+
+    expect(
+      controller.handleFailure('room_a', {
+        getCurrentRoomId: () => 'room_a',
+        hasPartnerLeft: () => partnerLeft,
+        hasUserSkipped: () => false,
+        isOffline: () => false,
+        onAutoSkip,
+        onStatusMessage,
+      })
+    ).toBe('ignored');
+
+    partnerLeft = false;
+    controller.handleFailure('room_b', {
+      getCurrentRoomId: () => 'room_b',
+      hasPartnerLeft: () => partnerLeft,
+      hasUserSkipped: () => false,
+      isOffline: () => false,
+      onAutoSkip,
+      onStatusMessage,
+    });
+    partnerLeft = true;
+    vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS);
+    expect(onAutoSkip).not.toHaveBeenCalled();
+  });
+
+  it('does nothing if the user already clicked Next manually', () => {
+    const controller = makeController();
+    const onAutoSkip = vi.fn();
+    const onStatusMessage = vi.fn();
+    let userSkipped = false;
+
+    controller.handleFailure('room_manual', {
+      getCurrentRoomId: () => 'room_manual',
+      hasPartnerLeft: () => false,
+      hasUserSkipped: () => userSkipped,
+      isOffline: () => false,
+      onAutoSkip,
+      onStatusMessage,
+    });
+    userSkipped = true;
+    vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS);
+    expect(onAutoSkip).not.toHaveBeenCalled();
+  });
+
+  it('shows offline message and does not increment or auto-skip when offline', () => {
+    const controller = makeController();
+    const onAutoSkip = vi.fn();
+    const onStatusMessage = vi.fn();
+
+    const result = controller.handleFailure('room_offline', {
+      getCurrentRoomId: () => 'room_offline',
+      hasPartnerLeft: () => false,
+      hasUserSkipped: () => false,
+      isOffline: () => true,
+      onAutoSkip,
+      onStatusMessage,
+    });
+
+    expect(result).toBe('offline');
+    expect(controller.getConsecutiveFailures()).toBe(0);
+    expect(onStatusMessage).toHaveBeenLastCalledWith(STUN_ONLY_MESSAGES.offline);
+    vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS * 2);
+    expect(onAutoSkip).not.toHaveBeenCalled();
+  });
+});
+
 
 

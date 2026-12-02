@@ -57,6 +57,33 @@ const TELEMETRY_STAGES = new Set([
   'track.received',
 ]);
 
+export const DISCONNECT_DEBOUNCE_MS = 3500;
+
+export function createDisconnectDebouncer(
+  onTrigger: () => void,
+  delayMs = DISCONNECT_DEBOUNCE_MS,
+  setTimer: (fn: () => void, ms: number) => number = (fn, ms) => window.setTimeout(fn, ms),
+  clearTimer: (id: number) => void = (id) => window.clearTimeout(id)
+) {
+  let timerId: number | null = null;
+  return {
+    schedule: () => {
+      if (timerId !== null) return;
+      timerId = setTimer(() => {
+        timerId = null;
+        onTrigger();
+      }, delayMs);
+    },
+    cancel: () => {
+      if (timerId !== null) {
+        clearTimer(timerId);
+        timerId = null;
+      }
+    },
+    isPending: () => timerId !== null,
+  };
+}
+
 function logWebRTC(event: string, details: Record<string, string | number | boolean | null>): void {
   console.info('[webrtc]', { event, ...details });
   if (TELEMETRY_STAGES.has(event) && details.roomId && details.roomId !== 'queue-waiting') {
@@ -225,6 +252,7 @@ export const useWebRTC = ({
   const ignoreOfferRef = useRef(false);
   const iceRestartInProgressRef = useRef(false);
   const disconnectTimerRef = useRef<number | null>(null);
+  const disconnectDebouncerRef = useRef<ReturnType<typeof createDisconnectDebouncer> | null>(null);
   const connectionTimeoutRef = useRef<number | null>(null);
   const offerRetransmitTimerRef = useRef<number | null>(null);
   const statsIntervalRef = useRef<number | null>(null);
@@ -471,6 +499,9 @@ export const useWebRTC = ({
 
       if (generation !== peerConnectionGenerationRef.current) return null;
 
+      disconnectDebouncerRef.current?.cancel();
+      disconnectDebouncerRef.current = null;
+
       const effectivePolicy = iceTransportPolicy || resolveIceTransportPolicy();
       const pc = new RTCPeerConnection({
         iceServers,
@@ -701,6 +732,7 @@ export const useWebRTC = ({
           window.clearTimeout(disconnectTimerRef.current);
           disconnectTimerRef.current = null;
         }
+        disconnectDebouncerRef.current?.cancel();
         if (offerRetransmitTimerRef.current !== null) {
           window.clearTimeout(offerRetransmitTimerRef.current);
           offerRetransmitTimerRef.current = null;
@@ -730,6 +762,7 @@ export const useWebRTC = ({
 
       const restartIce = async () => {
         if (pcRef.current !== pc || iceRestartInProgressRef.current) return;
+        disconnectDebouncerRef.current?.cancel();
 
         // If a local offer was already created while the signaling socket was reconnecting, re-send it
         if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
@@ -914,6 +947,29 @@ export const useWebRTC = ({
         void logSelectedCandidatePair();
       };
 
+      const disconnectDebouncer = createDisconnectDebouncer(() => {
+        if (
+          pcRef.current === pc &&
+          pc.connectionState !== 'connected' &&
+          pc.iceConnectionState !== 'connected' &&
+          pc.iceConnectionState !== 'completed'
+        ) {
+          previousConnectionStateRef.current = 'reconnecting';
+          setConnectionState('reconnecting');
+          scheduleAutoRecovery();
+        }
+      }, DISCONNECT_DEBOUNCE_MS);
+      disconnectDebouncerRef.current = disconnectDebouncer;
+
+      const clearDisconnectDebounce = () => {
+        disconnectDebouncer.cancel();
+      };
+
+      const scheduleDisconnectedRecovery = () => {
+        if (iceRetryTimerRef.current !== null) return;
+        disconnectDebouncer.schedule();
+      };
+
       pc.onconnectionstatechange = () => {
         const state = pc.connectionState;
         logWebRTC('peer.connection.state', { roomId, state });
@@ -925,14 +981,14 @@ export const useWebRTC = ({
           }
         } else if (state === 'disconnected') {
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            clearDisconnectDebounce();
             previousConnectionStateRef.current = 'offline';
             setConnectionState('offline');
           } else {
-            previousConnectionStateRef.current = 'reconnecting';
-            setConnectionState('reconnecting');
-            scheduleAutoRecovery();
+            scheduleDisconnectedRecovery();
           }
         } else if (state === 'failed') {
+          clearDisconnectDebounce();
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
             previousConnectionStateRef.current = 'offline';
             setConnectionState('offline');
@@ -953,14 +1009,14 @@ export const useWebRTC = ({
           }
         } else if (state === 'disconnected') {
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            clearDisconnectDebounce();
             previousConnectionStateRef.current = 'offline';
             setConnectionState('offline');
           } else {
-            previousConnectionStateRef.current = 'reconnecting';
-            setConnectionState('reconnecting');
-            scheduleAutoRecovery();
+            scheduleDisconnectedRecovery();
           }
         } else if (state === 'failed') {
+          clearDisconnectDebounce();
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
             previousConnectionStateRef.current = 'offline';
             setConnectionState('offline');
@@ -1374,6 +1430,8 @@ export const useWebRTC = ({
         window.clearTimeout(disconnectTimerRef.current);
         disconnectTimerRef.current = null;
       }
+      disconnectDebouncerRef.current?.cancel();
+      disconnectDebouncerRef.current = null;
       if (offerRetransmitTimerRef.current !== null) {
         window.clearTimeout(offerRetransmitTimerRef.current);
         offerRetransmitTimerRef.current = null;
@@ -1599,6 +1657,8 @@ export const useWebRTC = ({
       window.clearTimeout(disconnectTimerRef.current);
       disconnectTimerRef.current = null;
     }
+    disconnectDebouncerRef.current?.cancel();
+    disconnectDebouncerRef.current = null;
     if (offerRetransmitTimerRef.current !== null) {
       window.clearTimeout(offerRetransmitTimerRef.current);
       offerRetransmitTimerRef.current = null;

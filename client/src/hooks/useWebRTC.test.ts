@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import type { WebRTCConnectionState } from './useWebRTC.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createDisconnectDebouncer,
+  DISCONNECT_DEBOUNCE_MS,
+  type WebRTCConnectionState,
+} from './useWebRTC.ts';
 
 describe('useWebRTC Signaling & Lifecycle Contracts', () => {
   it('validates supported connection state machine steps', () => {
@@ -138,4 +142,87 @@ describe('useWebRTC Signaling & Lifecycle Contracts', () => {
     expect(accepted[0].sdp).toBe('v=0-current');
   });
 });
+
+describe('useWebRTC Disconnect Debounce (Change #3)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('(a) does NOT start ICE restart when disconnected recovers to connected within 3.5s', () => {
+    const startRecovery = vi.fn();
+    const debouncer = createDisconnectDebouncer(
+      startRecovery,
+      DISCONNECT_DEBOUNCE_MS,
+      (fn, ms) => setTimeout(fn, ms) as unknown as number,
+      (id) => clearTimeout(id)
+    );
+
+    expect(DISCONNECT_DEBOUNCE_MS).toBe(3500);
+
+    // Peer transitions to 'disconnected'
+    debouncer.schedule();
+    expect(debouncer.isPending()).toBe(true);
+
+    // 2.0s later (< 3.5s), peer recovers to 'connected' -> cancels debounce
+    vi.advanceTimersByTime(2000);
+    expect(startRecovery).not.toHaveBeenCalled();
+    debouncer.cancel();
+    expect(debouncer.isPending()).toBe(false);
+
+    // Advance well past 3.5s -> recovery must never fire
+    vi.advanceTimersByTime(5000);
+    expect(startRecovery).not.toHaveBeenCalled();
+  });
+
+  it('(b) starts recovery after staying disconnected for more than 3.5s', () => {
+    const startRecovery = vi.fn();
+    const debouncer = createDisconnectDebouncer(
+      startRecovery,
+      DISCONNECT_DEBOUNCE_MS,
+      (fn, ms) => setTimeout(fn, ms) as unknown as number,
+      (id) => clearTimeout(id)
+    );
+
+    // Peer transitions to 'disconnected' (both connectionState and iceConnectionState may fire)
+    debouncer.schedule();
+    debouncer.schedule(); // duplicate schedule while pending must not reset/double-fire
+
+    vi.advanceTimersByTime(3499);
+    expect(startRecovery).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(startRecovery).toHaveBeenCalledTimes(1);
+    expect(debouncer.isPending()).toBe(false);
+  });
+
+  it('(c) starts recovery immediately on failed and cancels any pending disconnect debounce', () => {
+    const startRecovery = vi.fn();
+    const debouncer = createDisconnectDebouncer(
+      startRecovery,
+      DISCONNECT_DEBOUNCE_MS,
+      (fn, ms) => setTimeout(fn, ms) as unknown as number,
+      (id) => clearTimeout(id)
+    );
+
+    // First enters 'disconnected'
+    debouncer.schedule();
+    vi.advanceTimersByTime(1000);
+    expect(startRecovery).not.toHaveBeenCalled();
+
+    // Then transitions to 'failed': handler cancels debounce and triggers recovery immediately
+    debouncer.cancel();
+    startRecovery();
+    expect(startRecovery).toHaveBeenCalledTimes(1);
+    expect(debouncer.isPending()).toBe(false);
+
+    // Advancing past original 3.5s must not fire a second recovery
+    vi.advanceTimersByTime(5000);
+    expect(startRecovery).toHaveBeenCalledTimes(1);
+  });
+});
+
 

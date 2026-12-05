@@ -2,10 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createDisconnectDebouncer,
   createStunAutoSkipController,
+  createOverallAttemptTimer,
   DISCONNECT_DEBOUNCE_MS,
   STUN_ONLY_AUTO_SKIP_DELAY_MS,
+  STUN_ONLY_INITIAL_TIMEOUT_MS,
   STUN_ONLY_MAX_CONSECUTIVE_SKIPS,
   STUN_ONLY_MESSAGES,
+  STUN_ONLY_OVERALL_TIMEOUT_MS,
+  STUN_ONLY_RESTART_TIMEOUT_MS,
   type WebRTCConnectionState,
 } from './useWebRTC.ts';
 
@@ -430,3 +434,160 @@ describe('useWebRTC STUN-Only Auto-Skip Controller (Change #2)', () => {
 
 
 
+
+describe('useWebRTC STUN-only overall signaling timeout', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const makeTimer = (onExpire: () => void, isStillPending: () => boolean) =>
+    createOverallAttemptTimer(
+      onExpire,
+      isStillPending,
+      STUN_ONLY_OVERALL_TIMEOUT_MS,
+      (fn, ms) => setTimeout(fn, ms) as unknown as number,
+      (id) => clearTimeout(id)
+    );
+
+  it('fires the failure path at 45s when signaling never completes', () => {
+    expect(STUN_ONLY_OVERALL_TIMEOUT_MS).toBe(45_000);
+    const onExpire = vi.fn();
+    const timer = makeTimer(onExpire, () => true);
+    timer.start();
+    vi.advanceTimersByTime(44_999);
+    expect(onExpire).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onExpire).toHaveBeenCalledTimes(1);
+  });
+
+  it('is cancelled when the ICE-phase timer takes over: a late SDP at ~22s is NOT killed at 45s', () => {
+    const overallExpire = vi.fn();
+    const iceBudgetExhausted = vi.fn();
+    let iceTimerStarted = false;
+    const overall = makeTimer(overallExpire, () => !iceTimerStarted);
+    overall.start();
+
+    // Late SDP: setRemoteDescription completes at 22s -> hook cancels overall and starts the 15s ICE timer
+    vi.advanceTimersByTime(22_000);
+    iceTimerStarted = true;
+    overall.cancel();
+    setTimeout(() => {
+      // 15s ICE timeout -> one ICE restart with a 10s budget
+      setTimeout(iceBudgetExhausted, STUN_ONLY_RESTART_TIMEOUT_MS);
+    }, STUN_ONLY_INITIAL_TIMEOUT_MS);
+
+    // 45s from PC creation: overall must not fire and the ICE budget must still be running
+    vi.advanceTimersByTime(45_000 - 22_000);
+    expect(overallExpire).not.toHaveBeenCalled();
+    expect(iceBudgetExhausted).not.toHaveBeenCalled();
+
+    // ICE budget (15s + 10s) completes at 22 + 25 = 47s, decided by the ICE path, not the overall cap
+    vi.advanceTimersByTime(2_000);
+    expect(iceBudgetExhausted).toHaveBeenCalledTimes(1);
+    expect(overallExpire).not.toHaveBeenCalled();
+  });
+
+  it('does not fire after connection success cancels it', () => {
+    const onExpire = vi.fn();
+    const timer = makeTimer(onExpire, () => true);
+    timer.start();
+    vi.advanceTimersByTime(20_000);
+    timer.cancel();
+    vi.advanceTimersByTime(60_000);
+    expect(onExpire).not.toHaveBeenCalled();
+  });
+
+  it('does not fire after room change, manual Next, unmount or terminateConnection cancels it', () => {
+    const onExpire = vi.fn();
+    const timer = makeTimer(onExpire, () => true);
+    timer.start();
+    vi.advanceTimersByTime(5_000);
+    timer.cancel();
+    expect(timer.isPending()).toBe(false);
+    vi.advanceTimersByTime(60_000);
+    expect(onExpire).not.toHaveBeenCalled();
+  });
+
+  it('does not fire for a stale PC (newer match) or an already-connected PC at fire time', () => {
+    const onExpire = vi.fn();
+    let stillPending = true;
+    const timer = makeTimer(onExpire, () => stillPending);
+    timer.start();
+    vi.advanceTimersByTime(30_000);
+    stillPending = false;
+    vi.advanceTimersByTime(15_000);
+    expect(onExpire).not.toHaveBeenCalled();
+  });
+
+  it('a duplicate start() does not double-schedule or reset the deadline', () => {
+    const onExpire = vi.fn();
+    const timer = makeTimer(onExpire, () => true);
+    timer.start();
+    vi.advanceTimersByTime(10_000);
+    timer.start();
+    vi.advanceTimersByTime(35_000);
+    expect(onExpire).toHaveBeenCalledTimes(1);
+  });
+
+  it('extendOnce on partner peer_ready restarts the full 45s exactly once', () => {
+    const onExpire = vi.fn();
+    const timer = makeTimer(onExpire, () => true);
+    timer.start();
+    vi.advanceTimersByTime(30_000);
+    expect(timer.extendOnce()).toBe(true);
+    vi.advanceTimersByTime(10_000);
+    expect(timer.extendOnce()).toBe(false); // second peer_ready must not extend again
+    vi.advanceTimersByTime(34_999);
+    expect(onExpire).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onExpire).toHaveBeenCalledTimes(1); // 30s + 45s = 75s from creation
+  });
+
+  it('can be re-armed after firing (offline re-check) without counting a failure', () => {
+    const onExpire = vi.fn();
+    const timer = makeTimer(onExpire, () => true);
+    timer.start();
+    vi.advanceTimersByTime(45_000);
+    expect(onExpire).toHaveBeenCalledTimes(1);
+    timer.start();
+    vi.advanceTimersByTime(45_000);
+    expect(onExpire).toHaveBeenCalledTimes(2);
+  });
+
+  it('after the overall failure path, controller guards still apply (offline, stale room, partner left, manual Next, 4th-failure cap)', () => {
+    const controller = createStunAutoSkipController(
+      STUN_ONLY_AUTO_SKIP_DELAY_MS,
+      STUN_ONLY_MAX_CONSECUTIVE_SKIPS,
+      (fn, ms) => setTimeout(fn, ms) as unknown as number,
+      (id) => clearTimeout(id)
+    );
+    const onAutoSkip = vi.fn();
+    const onStatusMessage = vi.fn();
+    const ctx = (roomId: string, over: Partial<Record<'offline' | 'left' | 'skipped', boolean>> = {}, current = roomId) => ({
+      getCurrentRoomId: () => current,
+      hasPartnerLeft: () => Boolean(over.left),
+      hasUserSkipped: () => Boolean(over.skipped),
+      isOffline: () => Boolean(over.offline),
+      onAutoSkip,
+      onStatusMessage,
+    });
+
+    expect(controller.handleFailure('r_off', ctx('r_off', { offline: true }))).toBe('offline');
+    expect(controller.handleFailure('r_old', ctx('r_old', {}, 'r_new'))).toBe('ignored');
+    expect(controller.handleFailure('r_left', ctx('r_left', { left: true }))).toBe('ignored');
+    expect(controller.handleFailure('r_next', ctx('r_next', { skipped: true }))).toBe('ignored');
+    expect(controller.getConsecutiveFailures()).toBe(0);
+
+    for (let i = 1; i <= 3; i++) {
+      expect(controller.handleFailure(`r${i}`, ctx(`r${i}`))).toBe('scheduled');
+      vi.advanceTimersByTime(STUN_ONLY_AUTO_SKIP_DELAY_MS);
+    }
+    expect(onAutoSkip).toHaveBeenCalledTimes(3);
+    expect(controller.handleFailure('r4', ctx('r4'))).toBe('capped');
+    expect(onStatusMessage).toHaveBeenLastCalledWith(STUN_ONLY_MESSAGES.networkBlocked);
+  });
+});

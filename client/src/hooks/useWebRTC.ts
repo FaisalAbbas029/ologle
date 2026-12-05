@@ -61,6 +61,9 @@ const TELEMETRY_STAGES = new Set([
 export const DISCONNECT_DEBOUNCE_MS = 3500;
 export const STUN_ONLY_INITIAL_TIMEOUT_MS = 15_000;
 export const STUN_ONLY_RESTART_TIMEOUT_MS = 10_000;
+// Overall cap for the STUN-only signaling phase only (offer/answer never completes).
+// Cancelled as soon as the ICE-phase 15s timer takes over, so it never shortens the 15s + 10s ICE budget.
+export const STUN_ONLY_OVERALL_TIMEOUT_MS = 45_000;
 export const STUN_ONLY_AUTO_SKIP_DELAY_MS = 1_500;
 export const STUN_ONLY_MAX_CONSECUTIVE_SKIPS = 3;
 
@@ -69,6 +72,47 @@ export const STUN_ONLY_MESSAGES = {
   networkBlocked: 'Direct connection failed. Try switching between Wi-Fi and mobile data.',
   offline: 'Connection interrupted • Waiting for network...',
 } as const;
+
+// One-shot overall attempt timer. Fires onExpire once after delayMs unless cancelled,
+// and only if isStillPending() is still true at fire time (same PC, not connected, ICE phase not started).
+// extendOnce() restarts the full delay a single time (used when the partner reports peer_ready,
+// so the partner's camera/mic permission prompt does not consume this budget twice).
+export function createOverallAttemptTimer(
+  onExpire: () => void,
+  isStillPending: () => boolean,
+  delayMs = STUN_ONLY_OVERALL_TIMEOUT_MS,
+  setTimer: (fn: () => void, ms: number) => number = (fn, ms) => window.setTimeout(fn, ms),
+  clearTimer: (id: number) => void = (id) => window.clearTimeout(id)
+) {
+  let timerId: number | null = null;
+  let extended = false;
+  const arm = () => {
+    timerId = setTimer(() => {
+      timerId = null;
+      if (isStillPending()) onExpire();
+    }, delayMs);
+  };
+  return {
+    start: () => {
+      if (timerId !== null) return;
+      arm();
+    },
+    cancel: () => {
+      if (timerId !== null) {
+        clearTimer(timerId);
+        timerId = null;
+      }
+    },
+    extendOnce: () => {
+      if (extended || timerId === null) return false;
+      extended = true;
+      clearTimer(timerId);
+      arm();
+      return true;
+    },
+    isPending: () => timerId !== null,
+  };
+}
 
 export interface StunAutoSkipContext {
   getCurrentRoomId: () => string;
@@ -336,6 +380,7 @@ export const useWebRTC = ({
   const hasConnectedInRoomRef = useRef<boolean>(false);
   const stunInitialTimerStartedRef = useRef<boolean>(false);
   const stunFailureReportedRoomRef = useRef<string | null>(null);
+  const overallAttemptTimerRef = useRef<ReturnType<typeof createOverallAttemptTimer> | null>(null);
   const onStunOnlyInitialFailureRef = useRef(onStunOnlyInitialFailure);
   onStunOnlyInitialFailureRef.current = onStunOnlyInitialFailure;
   const offerRetransmitTimerRef = useRef<number | null>(null);
@@ -588,6 +633,8 @@ export const useWebRTC = ({
       stunInitialTimerStartedRef.current = false;
       disconnectDebouncerRef.current?.cancel();
       disconnectDebouncerRef.current = null;
+      overallAttemptTimerRef.current?.cancel();
+      overallAttemptTimerRef.current = null;
 
       const effectivePolicy = iceTransportPolicy || resolveIceTransportPolicy();
       const pc = new RTCPeerConnection({
@@ -597,6 +644,26 @@ export const useWebRTC = ({
       });
       pcRef.current = pc;
       hasInitializedPcRef.current = true;
+
+      // STUN-only overall signaling cap. Created per RTCPeerConnection inside this closure, so the callback
+      // always uses THIS pc and THIS roomId (failStunOnlyAttempt is a const of the same closure; it is
+      // declared further below but is only invoked 45s later, long after the closure finished running).
+      if (!relayAvailableRef.current && !hasConnectedInRoomRef.current) {
+        const overallTimer = createOverallAttemptTimer(
+          () => {
+            logWebRTC('peer.connection.overall-timeout', { roomId, state: pc.connectionState });
+            failStunOnlyAttempt(true);
+          },
+          () =>
+            pcRef.current === pc &&
+            overallAttemptTimerRef.current === overallTimer &&
+            !hasConnectedInRoomRef.current &&
+            !stunInitialTimerStartedRef.current &&
+            pc.connectionState !== 'connected'
+        );
+        overallAttemptTimerRef.current = overallTimer;
+        overallTimer.start();
+      }
       // Preserve any early candidates in iceCandidatesQueue.current so they are not wiped
       setConnectionState('connecting');
       logWebRTC('peer.created', {
@@ -972,6 +1039,36 @@ export const useWebRTC = ({
         }
       };
 
+      // Shared STUN-only failure path (used by the ~25s ICE budget and by the 45s overall signaling cap).
+      const failStunOnlyAttempt = (fromOverallTimeout = false) => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          // Own network is offline: show offline state, do NOT count a failure, re-check after another 45s.
+          previousConnectionStateRef.current = 'offline';
+          setConnectionState('offline');
+          if (fromOverallTimeout) overallAttemptTimerRef.current?.start();
+          return;
+        }
+        overallAttemptTimerRef.current?.cancel();
+        if (iceRetryTimerRef.current !== null) {
+          window.clearTimeout(iceRetryTimerRef.current);
+          iceRetryTimerRef.current = null;
+        }
+        clearConnectionTimers();
+        logWebRTC('recovery.exhausted', {
+          roomId,
+          attempts: iceRetryAttemptRef.current,
+          stunOnlyFastFail: true,
+          overallTimeout: fromOverallTimeout,
+        });
+        setIsExhausted(true);
+        previousConnectionStateRef.current = 'failed';
+        setConnectionState('failed');
+        if (stunFailureReportedRoomRef.current !== roomId) {
+          stunFailureReportedRoomRef.current = roomId;
+          onStunOnlyInitialFailureRef.current?.(roomId);
+        }
+      };
+
       const scheduleAutoRecovery = () => {
         if (iceRetryTimerRef.current !== null) return;
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -997,15 +1094,7 @@ export const useWebRTC = ({
             return;
           }
 
-          clearConnectionTimers();
-          logWebRTC('recovery.exhausted', { roomId, attempts: attempt, stunOnlyFastFail: true });
-          setIsExhausted(true);
-          previousConnectionStateRef.current = 'failed';
-          setConnectionState('failed');
-          if (stunFailureReportedRoomRef.current !== roomId) {
-            stunFailureReportedRoomRef.current = roomId;
-            onStunOnlyInitialFailureRef.current?.(roomId);
-          }
+          failStunOnlyAttempt(false);
           return;
         }
 
@@ -1056,6 +1145,7 @@ export const useWebRTC = ({
           iceRetryTimerRef.current = null;
         }
         hasConnectedInRoomRef.current = true;
+        overallAttemptTimerRef.current?.cancel();
         iceRetryAttemptRef.current = 0;
         setReconnectAttempt(0);
         setIsExhausted(false);
@@ -1137,6 +1227,8 @@ export const useWebRTC = ({
           if (previousConnectionStateRef.current !== 'reconnecting') {
             setConnectionState('connecting');
           }
+          // Signaling completed and ICE is checking: the ICE-phase timer owns the budget from here on.
+          overallAttemptTimerRef.current?.cancel();
           if (
             !relayAvailableRef.current &&
             !hasConnectedInRoomRef.current &&
@@ -1364,6 +1456,10 @@ export const useWebRTC = ({
           if (signal.type === 'peer_ready') {
             const currentPc = pcRef.current;
             if (isInitiatorRef.current && currentPc) {
+              // Partner's media is ready (its camera/mic prompt is done): give signaling a fresh 45s, once.
+              if (!signal.iceRestart && overallAttemptTimerRef.current?.extendOnce()) {
+                logWebRTC('peer.connection.overall-timeout-extended', { roomId });
+              }
               const shouldNegotiate =
                 currentPc.connectionState !== 'connected' || Boolean(signal.iceRestart);
               if (shouldNegotiate) {
@@ -1467,6 +1563,8 @@ export const useWebRTC = ({
             if (generation !== peerConnectionGenerationRef.current) return;
             ignoreOfferRef.current = false;
             logWebRTC('sdp.offer.received', { roomId });
+            // setRemoteDescription completed: the ICE-phase timer owns the budget from here on.
+            overallAttemptTimerRef.current?.cancel();
             if (
               !relayAvailableRef.current &&
               !hasConnectedInRoomRef.current &&
@@ -1498,6 +1596,8 @@ export const useWebRTC = ({
             if (generation !== peerConnectionGenerationRef.current) return;
             ignoreOfferRef.current = false;
             logWebRTC('sdp.answer.received', { roomId });
+            // setRemoteDescription completed: the ICE-phase timer owns the budget from here on.
+            overallAttemptTimerRef.current?.cancel();
             if (
               !relayAvailableRef.current &&
               !hasConnectedInRoomRef.current &&
@@ -1597,6 +1697,8 @@ export const useWebRTC = ({
       }
       disconnectDebouncerRef.current?.cancel();
       disconnectDebouncerRef.current = null;
+      overallAttemptTimerRef.current?.cancel();
+      overallAttemptTimerRef.current = null;
       if (offerRetransmitTimerRef.current !== null) {
         window.clearTimeout(offerRetransmitTimerRef.current);
         offerRetransmitTimerRef.current = null;
@@ -1824,6 +1926,8 @@ export const useWebRTC = ({
     }
     disconnectDebouncerRef.current?.cancel();
     disconnectDebouncerRef.current = null;
+    overallAttemptTimerRef.current?.cancel();
+    overallAttemptTimerRef.current = null;
     if (offerRetransmitTimerRef.current !== null) {
       window.clearTimeout(offerRetransmitTimerRef.current);
       offerRetransmitTimerRef.current = null;
